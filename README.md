@@ -16,6 +16,14 @@ Copie `.env.example` para `.env` e preencha:
   `X-Internal-Api-Key` correto, 401.
 - `BACKEND_API_URL`: núcleo de onde vem o catálogo.
 - `MENU_BASE_URL`: base do link `{MENU_BASE_URL}/{slug}`.
+- `ALLOWED_ORIGINS`: origens permitidas no CORS, separadas por vírgula.
+- `APP_ENV`: `development` (padrão) ou `production`. Em produção, origem
+  curinga (`*`) no CORS é ignorada.
+- `LOG_LEVEL`: nível dos logs estruturados em JSON no stdout (`DEBUG`,
+  `INFO` padrão, `WARNING`, `ERROR`, `CRITICAL`).
+- `PORT`: porta do servidor (padrão `8002`).
+
+Nenhum valor real de credencial vai para o repositório, README ou log.
 
 ## Rodar
 
@@ -26,9 +34,18 @@ pip install -r requirements.txt
 uvicorn main:app --port 8002
 ```
 
-Saúde: `GET http://localhost:8002/health`.
+Saúde: `GET http://localhost:8002/health` (público, sem autenticação,
+responde apenas `{"status":"healthy","service":"robo_ia_atendimento"}`).
 Conversa: `POST http://localhost:8002/robo/chat` com o header interno e
 `{session_id, message, restaurant_name, slug, source}`.
+
+## Docker e produção
+
+- A imagem roda como usuário não-root (`app`), sem `--reload` e com
+  `HEALTHCHECK` em `GET /health`.
+- Os logs saem em JSON estruturado no stdout (`ts`, `level`, `logger`,
+  `message`, `exception`), sem segredos nem payloads.
+- `docker compose up -d --build` sobe o serviço com `restart: unless-stopped`.
 
 ## Testes
 

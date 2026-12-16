@@ -2,14 +2,20 @@
 Entry point para o microsserviço Robô de Atendimento IA.
 Roda de forma independente, conteinerizado, sem dependência do backend principal.
 """
+import logging
 import os
+
+from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from dotenv import load_dotenv
 
 load_dotenv()
 
+from logging_config import configure_logging
 from router import router
+
+configure_logging()
+logger = logging.getLogger(__name__)
 
 app = FastAPI(
     title="Robô de Atendimento IA",
@@ -19,13 +25,27 @@ app = FastAPI(
     redoc_url="/redoc",
 )
 
-_origins_env = os.getenv("ALLOWED_ORIGINS", "http://localhost:3000")
-allowed_origins = [o.strip() for o in _origins_env.split(",") if o.strip()]
+
+def _allowed_origins() -> tuple[list[str], bool]:
+    """Parse ALLOWED_ORIGINS and never allow a wildcard in production."""
+    raw = os.getenv("ALLOWED_ORIGINS", "http://localhost:3000")
+    origins = [o.strip().rstrip("/") for o in raw.split(",") if o.strip()]
+    is_production = os.getenv("APP_ENV", "development").strip().lower() == "production"
+    if is_production:
+        filtered = [o for o in origins if o != "*"]
+        if len(filtered) != len(origins):
+            logger.warning("Wildcard CORS origin ignored in production")
+        origins = filtered
+    has_wildcard = "*" in origins
+    return origins, not has_wildcard
+
+
+_origins, _allow_credentials = _allowed_origins()
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=allowed_origins,
-    allow_credentials=True,
+    allow_origins=_origins,
+    allow_credentials=_allow_credentials,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization", "X-Internal-Api-Key"],
 )
