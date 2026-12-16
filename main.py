@@ -13,7 +13,7 @@ from router import router
 
 app = FastAPI(
     title="Robô de Atendimento IA",
-    description="Microsserviço de chatbot para atendimento ao cliente via LangChain + OpenAI",
+    description="Atendimento com base no catalogo real do nucleo, via Groq",
     version="1.0.0",
     docs_url="/docs",
     redoc_url="/redoc",
@@ -27,7 +27,7 @@ app.add_middleware(
     allow_origins=allowed_origins,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "Authorization", "X-User-Id"],
+    allow_headers=["Content-Type", "Authorization", "X-Internal-Api-Key"],
 )
 
 
