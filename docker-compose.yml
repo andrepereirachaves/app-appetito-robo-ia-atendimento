@@ -2,6 +2,7 @@ services:
   robo_ia_atendimento:
     container_name: appetito_robo_ia_atendimento
     build: .
+    restart: unless-stopped
     ports:
       - "8002:8002"
     env_file:
