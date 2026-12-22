@@ -86,11 +86,19 @@ def test_llm_fora_do_ar_degrada_com_link_sem_inventar(monkeypatch):
         raise RuntimeError("groq down")
 
     monkeypatch.setattr(robo, "_call_llm", boom)
+    # Pedido na conversa é guiado ao cardápio sem depender do LLM (R6):
+    # mesmo com o provedor fora, o cliente recebe o link e o aviso de
+    # que nenhum pedido foi criado, sem preço inventado.
     r = client.post("/robo/chat", json={**BODY, "message": "quero fazer um pedido"}, headers=HEADERS)
     assert r.status_code == 200
-    assert r.json()["intent"] == "error"
+    assert r.json()["intent"] == "order_redirect_menu"
+    assert "nenhum pedido foi criado" in r.json()["response"]
     assert LINK in r.json()["response"]
     assert "R$" not in r.json()["response"]
+    # Erro do LLM em pergunta comum degrada honesto, com link se pedido.
+    r2 = client.post("/robo/chat", json={**BODY, "message": "manda o cardápio"}, headers=HEADERS)
+    assert r2.json()["intent"] == "error"
+    assert LINK in r2.json()["response"]
 
 
 def test_catalogo_vazio_nao_inventa_item(monkeypatch):
