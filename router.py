@@ -34,10 +34,15 @@ RATE_LIMIT_WINDOW_SECONDS = 600
 CONTEXT_MAX_PRODUCTS = 60
 CONTEXT_MAX_CHARS = 6000
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,79}$")
+# Link só quando o cliente pede cardápio/link ou quer pedir. Perguntar
+# taxa de entrega, horário ou preço NÃO é pedido de link.
 LINK_WORDS = (
-    "cardapio", "pedido", "pedir", "link", "comprar", "compra",
-    "menu", "encomendar", "delivery", "entrega",
+    "cardapio", "link", "menu", "pedir", "fazer um pedido",
+    "fazer pedido", "quero comprar", "encomendar", "onde peco",
+    "como peco", "como pedir",
 )
+PRICE_RE = re.compile(r"R\$\s*(\d{1,3}(?:\.\d{3})*,\d{2}|\d+,\d{2}|\d+\.\d{2})")
+URL_RE = re.compile(r"https?://\S+")
 
 _catalog_cache: dict = {}
 _history: dict = {}
@@ -81,6 +86,16 @@ def _require_internal_key(x_internal_api_key: Optional[str]) -> None:
         raise HTTPException(status_code=503, detail="Serviço não configurado.")
     if not x_internal_api_key or not hmac.compare_digest(x_internal_api_key, expected):
         raise HTTPException(status_code=401, detail="Não autorizado.")
+
+
+def _session_key(payload: "ChatRequest") -> str:
+    """Histórico e rate limit por restaurante + telefone/sessão.
+
+    Sem o restaurante na chave, o mesmo cliente falando com duas lojas
+    vazava o histórico de uma para o prompt da outra.
+    """
+    restaurant = payload.slug or payload.restaurant_id or payload.restaurant_name or "sem-loja"
+    return f"{restaurant}:{payload.session_id}"
 
 
 def _check_rate_limit(session_id: str) -> None:
@@ -206,6 +221,46 @@ def _remember(session_id: str, user_message: str, reply: str) -> None:
         del _history[oldest]
 
 
+def _catalog_prices(catalog: Optional[dict]) -> set:
+    """Todos os valores em centavos que o robô pode citar."""
+    prices = set()
+    if not catalog:
+        return prices
+    info = (catalog.get("restaurant") or {}).get("delivery_info") or {}
+    values = [info.get("delivery_fee"), info.get("min_order")]
+    for product in catalog.get("products") or []:
+        values += [product.get("price"), product.get("promotional_price")]
+        values += [s.get("price") for s in product.get("sizes") or []]
+        for group in product.get("option_groups") or []:
+            values += [o.get("price_addition") for o in group.get("options") or []]
+    for value in values:
+        try:
+            amount = float(value)
+        except (TypeError, ValueError):
+            continue
+        if amount > 0:
+            prices.add(round(amount * 100))
+    return prices
+
+
+def _validate_reply(reply: str, catalog: Optional[dict], link: Optional[str]) -> Optional[str]:
+    """None se a resposta do modelo é segura; senão o motivo da recusa.
+
+    A instrução no prompt não é garantia: preço citado fora do catálogo
+    real ou link estranho ao cardápio derrubam a resposta inteira.
+    """
+    allowed = _catalog_prices(catalog)
+    for raw in PRICE_RE.findall(reply or ""):
+        cents = round(float(raw.replace(".", "").replace(",", ".")) * 100) \
+            if "," in raw else round(float(raw) * 100)
+        if cents not in allowed:
+            return "preco_fora_do_catalogo"
+    for found in URL_RE.findall(reply or ""):
+        if not link or found.rstrip(".,)") != link:
+            return "link_estranho"
+    return None
+
+
 def _call_llm(system_prompt: str, history: list, message: str) -> str:
     """Chamada ao Groq; isolada para os testes mockarem sem rede."""
     from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
@@ -236,7 +291,8 @@ async def chat_with_robot(
     _require_internal_key(x_internal_api_key)
     if not payload.message.strip():
         raise HTTPException(status_code=400, detail="A mensagem não pode ser vazia.")
-    _check_rate_limit(payload.session_id)
+    session_key = _session_key(payload)
+    _check_rate_limit(session_key)
 
     slug = payload.slug if payload.slug and SLUG_RE.match(payload.slug) else None
     link = _menu_link(slug)
@@ -246,11 +302,12 @@ async def chat_with_robot(
     if slug and catalog is None:
         reply = (
             f"Olá! Sou o assistente virtual de {payload.restaurant_name}. "
-            "Não consegui carregar o cardápio agora, mas você pode ver tudo "
-            "e fazer seu pedido pelo link abaixo. Se preferir, chame um atendente."
+            "Não consegui carregar o cardápio agora. "
+            "Se preferir, chame um atendente."
         )
-        reply = _append_link(reply, link)
-        _remember(payload.session_id, payload.message, reply)
+        if wants_link:
+            reply = _append_link(reply, link)
+        _remember(session_key, payload.message, reply)
         return ChatResponse(session_id=payload.session_id, response=reply, intent="catalog_unavailable")
 
     groq_api_key = os.environ.get("GROQ_API_KEY", "")
@@ -261,7 +318,7 @@ async def chat_with_robot(
         )
         if wants_link:
             reply = _append_link(reply, link)
-        _remember(payload.session_id, payload.message, reply)
+        _remember(session_key, payload.message, reply)
         return ChatResponse(session_id=payload.session_id, response=reply, intent="mock_fallback")
 
     source = payload.source or "website"
@@ -276,7 +333,7 @@ async def chat_with_robot(
         "link ou um atendente humano. Respostas curtas, cordiais, em português.\n\n"
         f"CONTEXTO:\n{context}"
     )
-    history = _history_messages(payload.session_id)
+    history = _history_messages(session_key)
     try:
         reply = await asyncio.to_thread(_call_llm, system_prompt, history, payload.message)
     except Exception:
@@ -285,7 +342,19 @@ async def chat_with_robot(
         reply = _append_link(reply, link) if wants_link else reply
         return ChatResponse(session_id=payload.session_id, response=reply, intent="error")
 
+    refusal = _validate_reply(reply, catalog, link)
+    if refusal:
+        logger.warning("llm reply recusada motivo=%s slug=%s", refusal, slug)
+        reply = (
+            "Não tenho essa informação confirmada no cardápio da loja. "
+            "Posso te passar o link do cardápio ou chamar um atendente, como prefere?"
+        )
+        if wants_link:
+            reply = _append_link(reply, link)
+        _remember(session_key, payload.message, reply)
+        return ChatResponse(session_id=payload.session_id, response=reply,
+                            intent="unvalidated_reply_blocked")
     if wants_link:
         reply = _append_link(reply, link)
-    _remember(payload.session_id, payload.message, reply)
+    _remember(session_key, payload.message, reply)
     return ChatResponse(session_id=payload.session_id, response=reply, intent="general_query")
