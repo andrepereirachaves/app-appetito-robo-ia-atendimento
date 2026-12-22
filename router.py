@@ -35,14 +35,73 @@ CONTEXT_MAX_PRODUCTS = 60
 CONTEXT_MAX_CHARS = 6000
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,79}$")
 # Link só quando o cliente pede cardápio/link ou quer pedir. Perguntar
-# taxa de entrega, horário ou preço NÃO é pedido de link.
-LINK_WORDS = (
-    "cardapio", "link", "menu", "pedir", "fazer um pedido",
-    "fazer pedido", "quero comprar", "encomendar", "onde peco",
-    "como peco", "como pedir",
+# taxa de entrega, horário ou preço NÃO é pedido de link — nem quando a
+# pergunta cita a palavra "cardápio" ("quanto custa o X no cardápio?").
+LINK_REQUEST_RE = re.compile(
+    r"(\blink\b"
+    r"|\b(manda|envia|passa|mostra|quero|queria|preciso|ver|abrir|acessar|tem|onde|qual)\b"
+    r"[^.?!]{0,30}\b(cardapio|menu)\b"
+    r"|\b(cardapio|menu)\b[^.?!]{0,20}\b(digital|online|por favor|pfv)\b"
+    r"|^(oi|ola|bom dia|boa tarde|boa noite)?\s*(o\s+)?(cardapio|menu)\s*[.!?]*$"
+    r"|\b(onde|como)\s+(peco|pedir|faco|fazer)\b"
+    r"|\bcomo\s+faco\s+para\s+pedir\b)"
 )
-PRICE_RE = re.compile(r"R\$\s*(\d{1,3}(?:\.\d{3})*,\d{2}|\d+,\d{2}|\d+\.\d{2})")
+LINK_NEGATION_RE = re.compile(
+    r"\b(nao|nunca)\s+(quero|preciso|manda|envia|passa)\b[^.?!]{0,20}\b(link|cardapio|menu)\b"
+    r"|\bsem\s+(o\s+)?(link|cardapio|menu)\b"
+)
+# Intenção de fechar pedido na conversa. O robô NÃO cria pedido (R6 do
+# BDD): a resposta é determinística, diz isso com todas as letras e guia
+# para o cardápio, em vez de fingir que registrou alguma coisa.
+ORDER_REQUEST_RE = re.compile(
+    r"\b(quero|queria|vou|gostaria de|preciso|posso)\s+"
+    r"(pedir|fazer\s+(um\s+|o\s+)?pedido|encomendar|comprar)\b"
+    r"|\b(faz|faca|monta|registra|anota)\s+(um\s+|o\s+|meu\s+)?pedido\b"
+    r"|\bpedir\s+(um|uma|dois|duas|\d+)\b"
+    r"|\bcomo\s+(peco|pedir|faco\s+para\s+pedir)\b"
+    r"|\bme\s+ve\s+(um|uma|dois|duas|\d+)\b"
+)
+ORDER_INFO_RE = re.compile(
+    r"\b(quero|queria|preciso)\s+(saber|conhecer|perguntar|tirar)\b"
+    r"|\b(meu pedido|status do pedido|cancelar|cancela|atrasou|chegou|"
+    r"onde esta|acompanhar)\b[^.?!]{0,30}\bpedido\b"
+    r"|\bpedido\b[^.?!]{0,30}\b(atrasado|chegou|cancelar|status)\b"
+)
+PRICE_RES = (
+    re.compile(r"R\$\s*(\d{1,3}(?:\.\d{3})*(?:,\d{1,2})?|\d+(?:[.,]\d{1,2})?)"),
+    re.compile(r"(?<![\d.,])(\d{1,3}(?:\.\d{3})*,\d{2}|\d+\.\d{2})(?![\d])"
+               r"(?=\s*(?:reais|no pix|no cartao|a vista|por\b|!|\.|$|,|\)))"),
+    re.compile(r"(?<![\d.,])(\d+(?:[.,]\d{1,2})?)\s+reais\b"),
+)
 URL_RE = re.compile(r"https?://\S+")
+DOMAIN_RE = re.compile(
+    r"\b[\w-]+(?:\.[\w-]+)*\.(?:com\.br|com|net|org|io|dev|app|link|site|store|delivery)"
+    r"(?:/\S*)?"
+)
+# Pratos/bebidas comuns: se o modelo cita um que não existe no catálogo
+# (nome, categoria, descrição ou opção), a resposta é invenção — mesmo
+# sem preço ou com preço igual ao de outro item. Negação honesta
+# ("não temos pizza") passa.
+DISH_WORDS = (
+    "pizza", "sushi", "sashimi", "temaki", "acai", "pastel", "coxinha",
+    "esfirra", "esfiha", "yakisoba", "lasanha", "macarrao", "espaguete",
+    "risoto", "feijoada", "churrasco", "picanha", "salmao", "camarao",
+    "marmita", "tapioca", "crepe", "waffle", "panqueca", "omelete",
+    "salada", "sopa", "caldo", "sorvete", "milkshake", "milk-shake",
+    "suco", "refrigerante", "cerveja", "vinho", "caipirinha", "bolo",
+    "torta", "brownie", "pudim", "brigadeiro", "sanduiche", "hamburguer",
+    "burger", "hot dog", "cachorro-quente", "batata frita", "frango frito",
+    "kibe", "empada", "pao de queijo", "croissant", "donut", "churros",
+)
+NEGATION_WORDS = ("nao temos", "nao tem", "nao vendemos", "nao oferecemos",
+                  "nao trabalhamos", "infelizmente", "sem ", "nao esta",
+                  "nao disponivel", "indisponivel", "nao consta")
+GENERIC_LIST_WORDS = (
+    "horario", "funcionamento", "entrega", "taxa", "pagamento", "pix",
+    "cartao", "dinheiro", "endereco", "pedido minimo", "tempo", "aberto",
+    "fechado", "retirada", "balcao", "atendente", "whatsapp", "telefone",
+    "promocao", "promocoes", "cardapio", "menu", "link", "preco", "valor",
+)
 
 _catalog_cache: dict = {}
 _history: dict = {}
@@ -114,9 +173,29 @@ def _normalize(text: str) -> str:
     )
 
 
-def _wants_link(message: str) -> bool:
+def _wants_order(message: str, catalog: Optional[dict] = None) -> bool:
+    """Cliente tentando fechar pedido na conversa (não é pedido de info)."""
     normalized = _normalize(message)
-    return any(word in normalized for word in LINK_WORDS)
+    if ORDER_INFO_RE.search(normalized):
+        return False
+    if ORDER_REQUEST_RE.search(normalized):
+        return True
+    # "quero 2 X-Burger" / "quero um X-Burger": querer + item do catálogo.
+    if catalog and re.search(r"\b(quero|queria|me ve)\b", normalized):
+        for product in catalog.get("products") or []:
+            name = _normalize(str(product.get("name") or ""))
+            if name and name in normalized:
+                return True
+    return False
+
+
+def _wants_link(message: str, catalog: Optional[dict] = None) -> bool:
+    normalized = _normalize(message)
+    if LINK_NEGATION_RE.search(normalized):
+        return False
+    if _wants_order(message, catalog):
+        return True
+    return bool(LINK_REQUEST_RE.search(normalized))
 
 
 def _menu_link(slug: Optional[str]) -> Optional[str]:
@@ -243,21 +322,119 @@ def _catalog_prices(catalog: Optional[dict]) -> set:
     return prices
 
 
-def _validate_reply(reply: str, catalog: Optional[dict], link: Optional[str]) -> Optional[str]:
+def _price_cents(raw: str) -> int:
+    if "," in raw:
+        return round(float(raw.replace(".", "").replace(",", ".")) * 100)
+    return round(float(raw) * 100)
+
+
+def _catalog_vocabulary(catalog: Optional[dict]) -> str:
+    """Texto normalizado de tudo que existe de verdade na loja."""
+    if not catalog:
+        return ""
+    parts = [str((catalog.get("restaurant") or {}).get("name") or "")]
+    parts += [str(c.get("name") or "") for c in catalog.get("categories") or []]
+    for product in catalog.get("products") or []:
+        parts.append(str(product.get("name") or ""))
+        parts.append(str(product.get("description") or ""))
+        parts += [str(s.get("size_name") or "") for s in product.get("sizes") or []]
+        for group in product.get("option_groups") or []:
+            parts.append(str(group.get("name") or ""))
+            parts += [str(o.get("name") or "") for o in group.get("options") or []]
+    return _normalize(" | ".join(parts))
+
+
+def _catalog_names(catalog: Optional[dict]) -> list:
+    names = []
+    if not catalog:
+        return names
+    names.append(_normalize(str((catalog.get("restaurant") or {}).get("name") or "")))
+    names += [_normalize(str(c.get("name") or "")) for c in catalog.get("categories") or []]
+    for product in catalog.get("products") or []:
+        names.append(_normalize(str(product.get("name") or "")))
+        for group in product.get("option_groups") or []:
+            names += [_normalize(str(o.get("name") or "")) for o in group.get("options") or []]
+    return [n for n in names if n]
+
+
+def _validate_reply(
+    reply: str,
+    catalog: Optional[dict],
+    link: Optional[str],
+    wants_link: bool = False,
+    user_message: str = "",
+) -> Optional[str]:
     """None se a resposta do modelo é segura; senão o motivo da recusa.
 
-    A instrução no prompt não é garantia: preço citado fora do catálogo
-    real ou link estranho ao cardápio derrubam a resposta inteira.
+    A instrução no prompt não é garantia. Derruba a resposta inteira:
+    preço citado fora do catálogo real (em qualquer formato: "R$ 49",
+    "49,90", "49 reais"), link estranho, link do cardápio sem o cliente
+    ter pedido, prato que não existe na loja citado como se existisse
+    (mesmo sem preço, ou com preço igual ao de outro item) e item de
+    lista que não está no catálogo. Quem chama troca por fallback
+    honesto; invenção nunca é repassada.
     """
+    text = reply or ""
+    normalized = _normalize(text)
     allowed = _catalog_prices(catalog)
-    for raw in PRICE_RE.findall(reply or ""):
-        cents = round(float(raw.replace(".", "").replace(",", ".")) * 100) \
-            if "," in raw else round(float(raw) * 100)
-        if cents not in allowed:
-            return "preco_fora_do_catalogo"
-    for found in URL_RE.findall(reply or ""):
-        if not link or found.rstrip(".,)") != link:
+    for pattern in PRICE_RES:
+        for raw in pattern.findall(text):
+            if _price_cents(raw) not in allowed:
+                return "preco_fora_do_catalogo"
+    for found in URL_RE.findall(text):
+        cleaned = found.rstrip(".,)")
+        if not link or cleaned != link:
             return "link_estranho"
+        if not wants_link:
+            return "link_sem_pedido"
+    link_host_path = re.sub(r"^https?://", "", link) if link else None
+    for found in DOMAIN_RE.findall(_normalize(text)):
+        if link_host_path and found.rstrip(".,)") == _normalize(link_host_path):
+            if not wants_link:
+                return "link_sem_pedido"
+            continue
+        return "link_estranho"
+
+    vocabulary = _catalog_vocabulary(catalog)
+    names = _catalog_names(catalog)
+
+    # Prato citado como existente sem estar no catálogo.
+    for sentence in re.split(r"[.!?\n]", normalized):
+        if any(neg in sentence for neg in NEGATION_WORDS):
+            continue
+        for dish in DISH_WORDS:
+            if dish in sentence and dish not in vocabulary:
+                return "item_fora_do_catalogo"
+    # Cliente perguntou por prato que a loja não tem e o modelo confirmou
+    # sem citar o prato ("Temos sim!"): também é invenção.
+    user_normalized = _normalize(user_message)
+    asked_missing = any(
+        dish in user_normalized and dish not in vocabulary for dish in DISH_WORDS
+    )
+    if asked_missing and not any(neg in normalized for neg in NEGATION_WORDS):
+        if re.search(r"\b(temos|tem sim|sim|disponivel|pode pedir|claro)\b", normalized):
+            return "item_fora_do_catalogo"
+
+    # Item de lista (bullet/numerado) ou nome em negrito com preço que
+    # não corresponde a nada do catálogo.
+    for line in text.splitlines():
+        line_norm = _normalize(line)
+        is_bullet = bool(re.match(r"\s*(?:[-*•]|\d+[.)])\s+", line))
+        bold_names = re.findall(r"\*\*([^*]{2,60})\*\*", line)
+        candidates = []
+        if is_bullet:
+            candidates.append(re.sub(r"^\s*(?:[-*•]|\d+[.)])\s+", "", line_norm))
+        if bold_names and any(p.search(line) for p in PRICE_RES):
+            candidates += [_normalize(b) for b in bold_names]
+        for candidate in candidates:
+            candidate = re.sub(r"r\$\s*[\d.,]+", "", candidate).strip(" :–—-")
+            if len(candidate) < 3:
+                continue
+            if any(name in candidate or candidate in name for name in names):
+                continue
+            if any(word in candidate for word in GENERIC_LIST_WORDS):
+                continue
+            return "item_fora_do_catalogo"
     return None
 
 
@@ -296,9 +473,31 @@ async def chat_with_robot(
 
     slug = payload.slug if payload.slug and SLUG_RE.match(payload.slug) else None
     link = _menu_link(slug)
-    wants_link = _wants_link(payload.message)
 
     catalog = await _fetch_catalog(slug) if slug else None
+    wants_link = _wants_link(payload.message, catalog)
+
+    # R6: pedido pela conversa não é criado aqui. Resposta determinística
+    # em qualquer modo (com ou sem LLM/catálogo), explícita de que nada
+    # foi registrado, guiando para finalizar no cardápio.
+    if _wants_order(payload.message, catalog):
+        reply = (
+            "Consigo te ajudar com informações por aqui, mas ainda não fecho "
+            "nem registro pedido nesta conversa — nenhum pedido foi criado. "
+        )
+        if link:
+            reply += (
+                "Para pedir de verdade, escolha os itens e finalize no "
+                f"cardápio: {link}"
+            )
+        else:
+            reply += (
+                "Para pedir de verdade, use o link do cardápio da loja ou "
+                "chame um atendente."
+            )
+        _remember(session_key, payload.message, reply)
+        return ChatResponse(session_id=payload.session_id, response=reply,
+                            intent="order_redirect_menu")
     if slug and catalog is None:
         reply = (
             f"Olá! Sou o assistente virtual de {payload.restaurant_name}. "
@@ -329,8 +528,10 @@ async def chat_with_robot(
         f"{channel_hint} "
         "Responda SOMENTE com base no contexto real abaixo. Nunca invente item, "
         "preço, horário, taxa ou forma de pagamento. Se a informação não estiver "
-        "no contexto, diga que não tem essa informação e sugira o cardápio pelo "
-        "link ou um atendente humano. Respostas curtas, cordiais, em português.\n\n"
+        "no contexto, diga que não tem essa informação e sugira um atendente "
+        "humano. Não inclua link nem endereço de site na resposta e nunca diga "
+        "que um pedido foi registrado ou confirmado: pedidos só são fechados "
+        "no cardápio. Respostas curtas, cordiais, em português.\n\n"
         f"CONTEXTO:\n{context}"
     )
     history = _history_messages(session_key)
@@ -342,7 +543,7 @@ async def chat_with_robot(
         reply = _append_link(reply, link) if wants_link else reply
         return ChatResponse(session_id=payload.session_id, response=reply, intent="error")
 
-    refusal = _validate_reply(reply, catalog, link)
+    refusal = _validate_reply(reply, catalog, link, wants_link, payload.message)
     if refusal:
         logger.warning("llm reply recusada motivo=%s slug=%s", refusal, slug)
         reply = (
