@@ -72,14 +72,16 @@ def test_link_nao_duplica(monkeypatch):
     assert r.json()["response"].count("http://localhost:3001/teste-burger") == 1
 
 
-def test_catalogo_fora_do_ar_responde_com_link(monkeypatch):
+def test_catalogo_fora_do_ar_sem_link_sem_pedido(monkeypatch):
     async def down(slug):
         return None
     monkeypatch.setattr(robo, "_fetch_catalog", down)
     r = client.post("/robo/chat", json=BODY, headers=HEADERS)
     assert r.status_code == 200
     assert r.json()["intent"] == "catalog_unavailable"
-    assert "http://localhost:3001/teste-burger" in r.json()["response"]
+    assert "http://localhost:3001/teste-burger" not in r.json()["response"]
+    r2 = client.post("/robo/chat", json={**BODY, "message": "manda o cardápio"}, headers=HEADERS)
+    assert "http://localhost:3001/teste-burger" in r2.json()["response"]
 
 
 def test_historico_entra_na_segunda_mensagem(monkeypatch):
@@ -111,3 +113,48 @@ def test_mock_sinalizado_com_link(monkeypatch):
     r = client.post("/robo/chat", json={**BODY, "message": "manda o link"}, headers=HEADERS)
     assert r.json()["intent"] == "mock_fallback"
     assert "http://localhost:3001/teste-burger" in r.json()["response"]
+
+
+def test_taxa_de_entrega_nao_anexa_link(monkeypatch):
+    monkeypatch.setattr(robo, "_call_llm", lambda p, h, m: "A taxa é R$ 5,00.")
+    r = client.post("/robo/chat", json={**BODY, "message": "qual a taxa de entrega?"}, headers=HEADERS)
+    assert "http://localhost:3001" not in r.json()["response"]
+
+
+def test_preco_inventado_e_bloqueado(monkeypatch):
+    monkeypatch.setattr(robo, "_call_llm",
+                        lambda p, h, m: "Temos pizza grande por R$ 49,90!")
+    r = client.post("/robo/chat", json={**BODY, "message": "tem pizza?"}, headers=HEADERS)
+    assert r.json()["intent"] == "unvalidated_reply_blocked"
+    assert "49,90" not in r.json()["response"]
+    assert "pizza" not in r.json()["response"].lower()
+
+
+def test_preco_real_do_catalogo_passa(monkeypatch):
+    monkeypatch.setattr(robo, "_call_llm",
+                        lambda p, h, m: "O X-Burger está R$ 19,90 na promoção.")
+    r = client.post("/robo/chat", json={**BODY, "message": "quanto custa?"}, headers=HEADERS)
+    assert r.json()["intent"] == "general_query"
+    assert "R$ 19,90" in r.json()["response"]
+
+
+def test_link_estranho_e_bloqueado(monkeypatch):
+    monkeypatch.setattr(robo, "_call_llm",
+                        lambda p, h, m: "Pede aqui: https://exemplo-malicioso.com/x")
+    r = client.post("/robo/chat", json={**BODY, "message": "oi"}, headers=HEADERS)
+    assert r.json()["intent"] == "unvalidated_reply_blocked"
+    assert "exemplo-malicioso" not in r.json()["response"]
+
+
+def test_historico_nao_vaza_entre_restaurantes(monkeypatch):
+    seen = []
+    def fake_llm(prompt, history, message):
+        seen.append(list(history))
+        return "ok"
+    monkeypatch.setattr(robo, "_call_llm", fake_llm)
+    client.post("/robo/chat", json={**BODY, "message": "segredo da loja A"}, headers=HEADERS)
+    client.post("/robo/chat", json={**BODY, "message": "oi", "slug": "outra-loja",
+                                    "restaurant_name": "Outra Loja"}, headers=HEADERS)
+    assert seen[1] == []
+    client.post("/robo/chat", json={**BODY, "message": "de novo"}, headers=HEADERS)
+    assert ("cliente", "segredo da loja A") in seen[2]
